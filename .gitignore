@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+# Keep recordings, weights and credentials local.
+*.mp4
+*.mov
+*.wav
+*.mp3
+*.onnx
+*.pt
+.env
+.env.local

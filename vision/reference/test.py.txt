@@ -1,0 +1,6 @@
+from dom import *
+for n,img in data():
+ x0,y0=179,601
+ a=c.cvtColor(img[y0:645,x0:342],c.COLOR_BGR2GRAY)
+ k,lab,st,cen=c.connectedComponentsWithStats((a<34).astype('uint8'),8)
+ print(n,' '.join([f'{x+x0},{y+y0},{w},{h} '+str(np.round(cen[i+1]+[x0,y0],1).tolist()) for i,(x,y,w,h,u) in enumerate(st[1:]) if 30<=u and y+h>=16]))

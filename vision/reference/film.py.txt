@@ -1,0 +1,692 @@
+import cv2 as cv, numpy as np, math, glob, subprocess as sp,sys, json
+import os
+from functools import lru_cache
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+from pose import pose,wrist,racket
+from clock import *
+from math import sin,cos,atan2,pi
+cv.setNumThreads(1)
+os.chdir(folder.parent)
+W,H=1920,1080
+def color(s):return tuple(bytes.fromhex(s)[::-1])
+INK,NAV,CARD,LINE,WHT,GREY,LOW,AQ,BL,YL,OR,DEEP,DRK=[color(s) for s in '09101B 0E192B 142337 2A3D54 F6FAFF C6D5E7 97AEC4 57F3D0 80BCFF FFDD51 FF936C 162F43 07121F'.split()]
+AA=cv.LINE_AA
+def pt(p):return (round(p[0]),round(p[1]))
+def k01(x):return max(0,min(1,x))
+def tween(x):return 1-(1-k01(x))**3
+def sstep(x): x=k01(x);return x*x*(3-2*x)
+def fade(c,d,a):return tuple(round(x+(y-x)*a) for x,y in zip(c,d))
+def line(a,b,c,w=3):cv.line(im,pt(a),pt(b),c,w,AA)
+def dot(p,r,c,w=-1):cv.circle(im,pt(p),round(r),c,w,AA)
+def path(points,c,w=3,closed=False):cv.polylines(im,[np.int32(points)],closed,c,w,AA)
+def fill(points,c):cv.fillPoly(im,[np.int32(points)],c,AA)
+def polygon(points,c,opacity):
+ p=np.int32(points);x,y,w,h=cv.boundingRect(p);x=max(0,x-3);y=max(0,y-3)
+ dest=im[y:y+h+6,x:x+w+6];tmp=dest.copy();cv.fillPoly(tmp,[np.int32(p-[x,y])],c,AA);cv.addWeighted(tmp,opacity,dest,1-opacity,0,dest)
+def box(x,y,w,h,c):cv.rectangle(im,pt([x,y]),pt([x+w-1,y+h-1]),c,-1)
+def pane(x,y,w,h,c=INK,opacity=.87):
+ arr=im[round(y):round(y+h),round(x):round(x+w)];cv.addWeighted(arr,1-opacity,np.full_like(arr,c),opacity,0,arr)
+def dash(a,b,c,width=3,d=10,g=8):
+ a=np.array(a);b=np.array(b);l=np.linalg.norm(b-a);v=(b-a)/max(.001,l)
+ for i in np.arange(0,l,d+g):line(a+i*v,a+min(l,i+d)*v,c,width)
+def arrow(a,b,c,w=5,size=19,dotted=False):
+ a=np.array(a,dtype=float);b=np.array(b,dtype=float);v=(b-a)/max(1,np.linalg.norm(b-a));n=np.array([-v[1],v[0]])*.55*size
+ (dash if dotted else line)(a,b-.6*size*v,c,w)
+ fill([b,b-v*size+n,b-v*size-n],c)
+def ring(p,r,c,w=4):
+ dot(p,r,DRK,w+4);dot(p,r,c,w)
+def target(p,r,c,ph=0):
+ ring(p,r,c,4)
+ for i in range(4):
+  u=i*pi/2;v=np.array([cos(u),sin(u)])
+  line(p+v*(r+6),p+v*(r+14+3*math.sin(ph)),c,3)
+def mark(a,b,c,sz=5):
+ line(a,b,DRK,sz+4);line(a,b,c,sz)
+def join(a,r,c):
+ dot(a,r+3,DRK);dot(a,r,c);dot(a,max(2,r-5),WHT)
+fontpath='/usr/share/fonts/'
+af=fontpath+'truetype/artifacts/'
+fonts={'c':(fontpath+'opentype/noto/NotoSansCJK-Bold.ttc',2),'r':(fontpath+'opentype/noto/NotoSansCJK-Regular.ttc',2),'i':(af+'inter/Inter_700Bold.ttf',0),'m':(af+'dm-mono/DMMono_400Regular.ttf',0),'b':(af+'barlow-condensed/BarlowCondensed_700Bold.ttf',0),'v':(af+'barlow-condensed/BarlowCondensed_700Bold_Italic.ttf',0)}
+@lru_cache(180)
+def font(a,s):return ImageFont.truetype(fonts[a][0],s,index=fonts[a][1])
+@lru_cache(1250)
+def glyph(t,a,s,col):
+ f=font(a,s)
+ l,top,r,b=f.getbbox(t);w=r-l;h=b-top
+ mask=Image.new('L',(w+4,h+4));ImageDraw.Draw(mask).text((2-l,2-top),t,255,font=f)
+ arr=np.asarray(mask);mask=cv.merge([arr]*3)
+ return mask,np.zeros_like(mask)+np.uint8(col)
+def txt(x,y,t,s=36,c=WHT,a='c',pos='l',width=2000):
+ m,q=glyph(str(t),a,s,c)
+ while q.shape[1]>width and s>16:
+  s-=1;m,q=glyph(str(t),a,s,c)
+ h,w=q.shape[:2];x=round(x-(w if pos=='r' else w/2 if pos=='m' else 0));y=round(y-h/2)
+ if x<0 or x+w>W or y<0 or y+h>H: print('CLIP',x,y,t,w,h);return
+ part=im[y:y+h,x:x+w]
+ cv.add(cv.multiply(part,cv.bitwise_not(m),scale=1/255),cv.multiply(q,m,scale=1/255),part)
+def badge(x,y,t,c=AQ,s=29,align='l',reverse=False):
+ w=glyph(t,'c',s,c)[0].shape[1]+38;h=s+24
+ if align=='m':x-=w/2
+ elif align=='r':x-=w
+ box(x,y-h/2,w,h,c if reverse else DRK)
+ if not reverse:box(x,y-h/2,5,h,c)
+ txt(x+w/2,y,t,s,DRK if reverse else c,'c','m')
+ return w
+def label(p,x,y,t,c,rs=30,sz=31):
+ target(np.array(p),rs,c)
+ v=np.array((x,y))-p;norm=np.linalg.norm(v)
+ a=p+v*(rs+1)/norm
+ mark(a,(x,y),c,3);badge(x,y,t,c,sz,'r' if x<p[0] else 'l')
+def getj(a):
+ d=json.load(open(a+'.json'))
+ return {int(k):v for k,v in d.items()}
+balls={**getj('firstball'),**getj('secondball')}
+ball={k:np.array([(p[0]-152)*2,(p[1]-446)*2]) for k,p in balls.items()}
+shoes={k:(np.array(p).reshape(2,2)-[152,446])*2 for k,p in getj('shoes').items()}
+capture=cv.VideoCapture(glob.glob('upload/3EFF*mp4')[0])
+src=[]
+lut=np.uint8(np.clip(255*((np.arange(256)/255)**.88)*1.065-4,0,255))
+for i in range(260):
+ ok,p=capture.read()
+ p=cv.LUT(p[366:734,:],lut)
+ hsv=cv.cvtColor(p,cv.COLOR_BGR2HSV);hsv[:,:,1]=cv.LUT(hsv[:,:,1],np.uint8(np.minimum(np.arange(256)*1.18,255)))
+ p=cv.cvtColor(hsv,cv.COLOR_HSV2BGR)
+ src.append(cv.addWeighted(p,1.25,cv.GaussianBlur(p,(5,5),.9),-.25,0))
+capture.release()
+@lru_cache(28)
+def videoimg(f,w,h,cx,cy,sw):
+ z=w/sw
+ M=np.array([[2*z,0,w/2-(304+cx-1)*z-.5],[0,2*z,h/2-(160+cy-1)*z-.5]])
+ return cv.warpAffine(src[f],M,(w,h),flags=cv.INTER_CUBIC,borderMode=cv.BORDER_REPLICATE)
+def clip(rect,f,cx=300,cy=218,sw=646):
+ x,y,w,h=rect;z=w/sw
+ im[y:y+h,x:x+w]=videoimg(f,w,h,cx,cy,sw)
+ def at(p):
+  return np.asarray(p)*z+np.array([x+w/2-cx*z,y+h/2-cy*z])
+ return at
+def tagframe(r,f,mode,co=YL):
+ x,y,w,h=r
+ bg=DRK
+ w1=glyph(mode,'c',29,co)[0].shape[1]+40
+ pane(x+19,y+19,w1+158,55,bg,.92)
+ txt(x+35,y+46,mode,29,co)
+ box(x+21+w1,y+34,2,26,LINE)
+ txt(x+w1+99,y+47,f'{f/30:04.2f} s',29,WHT,'m','m')
+def trail(at,f,minf=0,n=12,c=YL,rad=17,scatter=False):
+ for j in range(max(minf,f-n),f+1):
+  if j not in ball:continue
+  p=at(ball[j]);r=(j-(f-n))/n
+  if j-1 in ball and j>max(minf,f-n):
+   line(at(ball[j-1]),p,DRK,round(4+r*4))
+   line(at(ball[j-1]),p,fade((95,99,99),c,.27+r*.73),round(2+3*r))
+  if scatter and j!=f:dot(p,4,DRK);dot(p,3,c)
+ if f in ball:
+  p=at(ball[f]);ring(p,rad,c,3)
+def axis(at,f,c,measure=True):
+ u=pose(f);sh,hip=at(u[:2].mean(0)),at(u[2:4].mean(0))
+ up=hip+np.array((0,-(hip[1]-sh[1])*1.45))
+ dash(up,hip,WHT,3,12,10);mark(sh,hip,c,5)
+ for p in (hip,sh):join(p,10,c)
+ deg=math.degrees(math.atan2(sh[0]-hip[0],hip[1]-sh[1]))
+ if measure:
+  cv.ellipse(im,pt(hip),(116,116),0,-90+min(0,deg),-90+max(deg,0),c,5,AA)
+ return sh,hip,round(abs(deg))
+def sticks(at,f,c=AQ,leg=None,arm=True,scale=1,plate=True):
+ j=at(pose(f))
+ if plate:polygon(j[[0,1,3,2]],c,.18)
+ pairs=[(0,1),(0,2),(1,3),(2,3),(2,4),(3,5),(4,6),(5,7)]
+ if arm:
+  if f<83 or f>95:pairs.append((0,8))
+  if f<=98 or f>=111:pairs.append((1,9))
+ for i,k in pairs:mark(j[i],j[k],leg if leg and k in (5,7) else c,round(6*scale))
+ if f in wrist and arm:
+  mark(j[9],at(wrist[f]),YL,round(6*scale));join(at(wrist[f]),round(9*scale),YL)
+ for i in set(k for p in pairs for k in p):join(j[i],round(9*scale),leg if leg and i in (5,7) else c)
+ return j
+def racketpath(at,f,vis=18):
+ for j in range(max(83,f-vis),f+1):
+  if j not in racket or j-1 not in racket:continue
+  a=at(racket[j-1]);b=at(racket[j])
+  mark(a,b,YL,4)
+ if f in racket:ring(at(racket[f]),32,YL,4)
+def oppos(at,f,c):
+ j=np.array([(460,123),(457,146),(477,141),(494,139)]) if f==75 else np.array([(478,116),(454,145),(418,141),(403,142)])
+ j=at(j)
+ for a,b in zip(j,j[1:]):mark(a,b,c,6)
+ for p in j[:-1]:join(p,9,c)
+ target(j[-1],40,c)
+ return j
+def stand(at,f):
+ left,right=at(shoes[f])
+ for k,c in [(1,YL),(0,BL)]:
+  for j in range(max(215,f-10),f):
+   mark(at(shoes[j][k]),at(shoes[j+1][k]),c,4)
+ for p,c in [(left,BL),(right,YL)]:ring(p,31,c,4)
+ return left,right
+def dim(feet,y,c):
+ a,b=sorted(feet,key=lambda p:p[0])
+ for p in [a,b]:
+  dash([p[0],p[1]+32],[p[0],y],c,2,7,6);line((p[0],y-10),(p[0],y+10),c,4)
+ line([a[0],y],[b[0],y],c,3)
+def back():
+ Y,X=np.mgrid[0:1080:1,0:1920:1]
+ factor=np.exp(-((X-1410)**2+(Y-100)**2)/(1000**2))
+ dest=np.uint8(np.array(INK)+factor[...,None]*[18,10,6])
+ return dest
+bg=back()
+def logo(x,y):
+ for i in range(3):
+  d=12*i
+  fill([(x+d,y+18),(x+d+9,y+18),(x+d+23,y-17),(x+d+14,y-17)],YL)
+ dot([x+55,y-10],8,AQ)
+ txt(x+78,y,'PITT',45,WHT,'v')
+ box(x+159,y-14,2,28,LINE)
+ txt(x+180,y,'乒乓复盘',32,WHT)
+def header(tab,t,ct,head,sub=''):
+ logo(48,46)
+ tabs=['落点与变线','正手还原','发球衔接','上台训练']
+ for i,v in enumerate(tabs):
+  x=622+i*225;hi=i==tab
+  txt(x,47,f'0{i+1}',27,ct if hi else LOW,'m')
+  txt(x+50,47,v,29,ct if hi else LOW,'c' if hi else 'r')
+  if hi:box(x,84,49+len(v)*29,5,ct)
+ txt(1870,46,'开球网  1500   /   近端蓝黄衣',29, GREY,'c','r')
+ line((48,90),(1872,90),LINE,2)
+ box(48,116,9,52,ct)
+ txt(76+round(18*(1-tween(t*7))),141,head,54,WHT)
+ if sub:txt(1872,144,sub,31,LOW,'c','r')
+def footer(i,k,caption,c):
+ y=999
+ for d in [-1,1]:
+  xc=960+d*min(824,(glyph(caption,'c',48,WHT)[0].shape[1]/2+108))
+  line((xc-50,y),(xc+50,y),c,3)
+ txt(960,y,caption,48,WHT,'c','m',1450)
+ for a,b in [(0,6),(6,11),(11,15),(15,19)]:
+  x=round(1920*start[a]/total);x2=round(1920*(start[b] if b<19 else total)/total)-5
+  box(x,1072,x2-x,8,LINE)
+  loc=min(x2,round((start[i]+k+1)*1920/total))
+  if loc>x:box(x,1072,loc-x,8,[AQ,OR,BL,YL][[0,6,11,15].index(a)])
+def tick(lab,x,y,co):
+ box(x,y-12,6,24,co);txt(x+22,y,lab,30,co)
+def court(x,y,w,h,ct=AQ):
+ box(x,y,w,h,DEEP)
+ for i in range(1,6):line((x+i*w/6,y),(x+i*w/6,y+h),LINE,1)
+ for i in range(1,10):line((x,y+i*h/10),(x+w,y+i*h/10),LINE,1)
+ line((x+w/2,y),(x+w/2,y+h),LOW,2)
+ path([(x,y),(x+w,y),(x+w,y+h),(x,y+h)],GREY,3,True)
+ line((x-15,y+h/2+5),(x+w+15,y+h/2+5),INK,7)
+ line((x-15,y+h/2),(x+w+15,y+h/2),WHT,4)
+ for a in [x-15,x+w+15]:box(a-5,y+h/2-9,10,18,WHT)
+ return lambda a,b:np.array([x+w*a,y+h*b])
+def pool(p,co,r=55,a=.23):
+ x,y=pt(p)
+ for sc,op in [(1,.11),(.72,.16),(.40,.26)]:
+  rx=round(r*sc);ry=round(r*.77*sc)
+  if not rx or not ry:continue
+  reg=im[y-ry-2:y+ry+3,x-rx-2:x+rx+3]
+  lay=reg.copy();cv.ellipse(lay,(rx+2,ry+2),(rx,ry),0,0,360,co,-1,AA)
+  cv.addWeighted(lay,op,reg,1-op,0,reg)
+ cv.ellipse(im,(x,y),(r,round(.77*r)),0,0,360,co,2,AA)
+def mapshot(t,focus=3,compare=False,fr=105):
+ x,y,w,h=1272,198,600,730
+ box(x,y,w,h,CARD);tick('俯视落区估计',x+34,y+48,AQ)
+ txt(x+w-32,y+48,'第一分',28,LOW,'r','r')
+ line((x+32,y+87),(x+w-32,y+87),LINE,2)
+ txt(1572,324,'对 手',28,WHT,'c','m')
+ ptc=court(1413,360,318,438)
+ txt(1572,837,'你',28,WHT,'c','m')
+ if fr<(61 if focus==3 else 94) and not compare:
+  op=2 if focus==3 else 4
+  a=ptc(.49,.12) if op==2 else ptc(.65,.12)
+  b=ptc(.38,.82) if op==2 else ptc(.66,.75)
+  pr=k01((fr-45)/11 if op==2 else (fr-75)/10)
+  if pr>.03:arrow(a,a+(b-a)*pr,WHT,3,13,True)
+  if pr>=.98:
+   pool(b,GREY,37);dot(b,20,GREY);txt(*b,f'0{op}',24,INK,'b','m')
+ for k,(u,v,co) in enumerate([(.63,.23,BL),(.28,.14,YL)]):
+  if k==1 and focus==3:continue
+  lab=3+k*2
+  p=ptc(u,v);highlight=lab==focus or compare
+  a=ptc(.39 if k==0 else .67,.89 if k==0 else .78)
+  r=k01(t)
+  if compare or not highlight:r=1
+  cc=co if highlight else fade(co,CARD,.45)
+  if r>0:
+   p1=a+(p-a)*r
+   arrow(a,p1,cc,4,14,True);dot(a,7,cc);dot(p1,7,cc)
+  if r>=.88:
+   pool(p,cc,48);dot(p,23,cc);txt(p[0],p[1],f'0{lab}',28,INK,'b','m')
+ txt(1572,887,'虚线为方向示意',26,LOW,'r','m')
+def card(r,co,small,big,lines=[]):
+ x,y,w,h=r
+ box(x,y,w,h,CARD);box(x,y,w,6,co)
+ tick(small,x+36,y+67,co)
+ txt(x+34,y+157,big,55,WHT,'c','l',w-58)
+ if lines:
+  line((x+34,y+220),(x+w-34,y+220),LINE,2)
+  for i,text in enumerate(lines):txt(x+36,y+278+i*60,text,36,GREY,'r','l',w-65)
+def progress(u,a,b):
+ return int(round(a+(b-a)*k01(u)))
+R=(48,198,1196,730)
+R2=(1272,198,600,730)
+LFT=(48,198,900,730);RGT=(972,198,900,730)
+captions=[
+ [(0,'这分赢了，你觉得关键在哪一板？')],
+ [(0,'先看第三板'),(1.32,'反手借力，把球送到对方反手')],
+ [(0,'他在身前就能接'),(1.54,'下一板怎么调动他？')],
+ [(0,'看你的正手'),(1.12,'第五板突然变线，他只能伸手去够')],
+ [(0,'两次触球放在一起看'),(1.98,'一次在胸前，一次在身体外侧')],
+ [(0,'这一板，线路选得好'),(1.86,'可要是他快挡回来呢？')],
+ [(0,'从你出手到对方触球'),(2,'反手大约半秒，正手只剩 0.37 秒')],
+ [(0,'再看收拍。右腿伸开，上身向左转'),(2.94,'拍头绕到了左肩外')],
+ [(0,'对方碰球时，你还在收拍'),(2.35,'随后，你已经开始往回转')],
+ [(0,'这球停在网边'),(1.56,'下一板能不能跟上，要靠练球验证')],
+ [(0,'试试七成力变线'),(1.83,'左腿接住身体，顺势把拍带回身前')],
+ [(0,'再看第二分'),(1.29,'发球以后，盯住你的右脚')],
+ [(0,'转身时，两脚在画面里几乎重叠'),(2.98,'随后再次分开')],
+ [(0,'对手抢接的这一刻，你的右脚还在向外移')],
+ [(0,'再过 0.20 秒，站位才打开'),(2.44,'试着把转身和落脚连起来')],
+ [(0,'上台先练 5 分钟'),(1.7,'发同一种球，让陪练快回反手或中路'),(4.6,'第三板打向持拍肘')],
+ [(0,'再练 10 分钟，反手过渡，正手变线'),(2.85,'让陪练随机挡到中路或正手')],
+ [(0,'最后 5 分钟，只算 10 个有效回球'),(2.97,'第七板能接上 7 个，就算达标')],
+ [(0,'记住，变线要果断，打完接下一板。')]]
+def playbars(i,f,x,y):
+ pos=sum(1 for t in (24,46,60,75,94,105) if f>=t)
+ for j in range(6):
+  lit=(pos>=j+1); cc=YL if j%2==0 else BL
+  xx=x+j*81
+  box(xx,y,69,6,cc if lit else LINE)
+  txt(xx+34,y+42,f'0{j+1}',32,cc if lit else LOW,'m','m')
+def openview(i,k,t):
+ closing=i==18
+ f=min(125,48+k) if closing else k
+ # Keep the whole court visible to the right of a typographic slate
+ r=(622,0,1298,954)
+ at=clip(r,f,304,218,655)
+ if not closing or k<85:trail(at,f,n=7,rad=15)
+ for j in range(1,4):
+  x=621-j*8
+  box(x,0,8,954,[CARD,LINE,INK][j-1])
+ box(613,0,8,954,AQ if closing else YL)
+ logo(59,68)
+ badge(60,193,'开球网 1500   /   近端蓝黄衣' if not closing else '20 分钟专项训练',AQ,31)
+ offset=round(38*(1-tween(t*2.2)))
+ a='变线之后' if closing else '你赢在'
+ b='再接一板' if closing else '哪一板？'
+ txt(52,336+offset,a,108,WHT)
+ txt(50,484+offset,b,119,YL)
+ if not closing:
+  txt(63,638,'第一分    /    原速回放',38,GREY)
+  playbars(i,f,57,729)
+  dot([74,861],8,YL);txt(93,860,'你',30,WHT);dot([207,861],8,BL);txt(226,860,'对手',30,WHT)
+  txt(531,858,f'{f/30:.2f} s',28,LOW,'m','r')
+ else:
+  line((60,617),(540,617),LINE,2)
+  for j,(a,b) in enumerate([('发球后','转身落位'),('正手后','收拍看人'),('第七板','打回台上')]):
+   txt(62,690+86*j,a,36,GREY);txt(274,690+86*j,b,42,AQ)
+  if f>=118:badge(1270,849,'保留变线，练好衔接',AQ,36,'m')
+def highlight(k,i,t):
+ name={1:'第三板，反手送到对方反手位',2:'这一球，他能在身前接',3:'第五板，突然变到对方正手',4:'同一个对手，两次触球位置',5:'变线把人调开了，你呢？'}
+ sub='第一分    /    球心轨迹与落区' if i in [1,3] else ('第一分    /    对手特写' if i in [2,4] else '第一分    /    第五板后')
+ header(0,t,AQ,name[i],sub)
+ if i in [1,3]:
+  a,b,d,first,last=(45,75,4,61,70) if i==1 else (75,105,3,94,103)
+  f=min(b,a+k//d)
+  at=clip(R,f,313,221,654)
+  tagframe(R,f,'慢放  1/'+str(d) if f!=b else '触球定格')
+  cc=BL if i==1 else YL
+  if f<first:trail(at,f,a,n=12,c=WHT)
+  else:trail(at,f,first,n=17,c=cc,scatter=True)
+  if f>=last:
+   loc=at(ball[last]);dot(loc,6,cc)
+   if f==b:target(at(ball[b]),35,cc)
+  if i==1 and f>=60 and f<70:
+   badge(847,841,'第三板   反手借力',BL,32)
+  if i==3 and f>=94:
+   badge(847,841,'第五板   正手变线',YL,32)
+  if i==1 and f==75:dot(at(ball[75]),4,BL)
+  mapshot(k01((f-first+1)/(last-first+1)),3 if i==1 else 5,fr=f)
+ elif i==2:
+  f=min(75,63+k//4)
+  at=clip(R,f,461,140,345-26*tween(t/2.6));tagframe(R,f,'对手放大',BL)
+  trail(at,f,61,16,BL,24,True)
+  if f==75:
+   p=oppos(at,75,BL)
+   label(p[-1],739,700,'胸前触球',BL,42)
+  card(R2,BL,'观察对方持拍肘','反手直接回挡',['手臂仍在身体前方','不需要向外大幅伸展'])
+  r=(1308,578,528,303)
+  q=clip(r,75,298,204,615)
+  target(q((492,140)),26,BL)
+  badge(1321,844,'全景  /  2.50 s',BL,24)
+ elif i==4:
+  for j,(r,c,f) in enumerate([(LFT,BL,75),(RGT,YL,105)]):
+   x,y,w,h=r
+   vis=clip((x,y,w,600),f,471,134,286-5*tween(t/4))
+   tagframe(r,f,['第四板','第六板'][j],c)
+   if k>[18,60][j]:
+    a=oppos(vis,f,c)
+    if j:arrow(vis((459,165)),vis((405,166)),YL,5,18)
+   box(x,y+600,w,130,CARD)
+   box(x,y+600,8,130,c)
+   txt(x+38,863,['反手，身前回挡','正手，伸手去够'][j],48,c)
+   txt(x+w-24,864,['接你的第三板','接你的第五板'][j],30,GREY,'r','r')
+ elif i==5:
+  f=progress((k-4)/63,84,105)
+  at=clip(R,f,313,221,649);tagframe(R,f,'变线回放',YL)
+  trail(at,f,94,n=14,c=YL,scatter=True)
+  if f>=105:
+   target(at(ball[105]),30,YL)
+   label(at((130,202)),455,408,'看你的拍',OR,37)
+  mapshot(1,5,True)
+def bands(i,k,t):
+ header(1,t,OR,'这一板，对手更快碰到球','第一分    /    两次击球间隔')
+ for j,(r,n,m,c) in enumerate([(LFT,60,75,BL),(RGT,94,105,YL)]):
+  x,y,w,h=r;st=15;f=min(m,n+max(0,(k-st)//5))
+  at=clip((x,y,w,482),f,318,206,641)
+  trail(at,f,n,16,c,14,True)
+  if f==m:target(at(ball[m]),25,c)
+  tagframe(r,f,['第三板后','第五板后'][j],c)
+  box(x,680,w,248,CARD)
+  txt(x+36,746,['反手后','正手后'][j],41,WHT)
+  txt(x+36,808,['约 2.00 至 2.50 秒','约 3.13 至 3.50 秒'][j],30,GREY,'r')
+  zz=(f-n)/(m-n)
+  txt(x+831,763,['≈ 0.50','≈ 0.37'][j] if zz>=1 else '%.2f'%((f-n)/30),83,c,'b','r')
+  txt(x+848,778,'秒',31,c)
+  for m1 in range(15):
+   x0=x+38+55*m1
+   box(x0,867,47,20,c if (m1+1)<=zz*(m-n)+.01 else LINE)
+def stickshot(i,k,t):
+ header(1,t,OR,'正手出球后，拍头去了哪里？','第一分    /    二维骨架示意')
+ f=min(105,82+max(0,(k-4)//5))
+ at=clip(R,f,237,234,613)
+ tagframe(R,f,'慢放  1/5' if f not in [105,125] else '定格',OR)
+ trail(at,f,75,11,WHT,17)
+ sticks(at,f,AQ,OR,True)
+ racketpath(at,f,7)
+ if f>=100:
+  label(at(racket[f]),252,402,'左肩外',YL,39)
+ x,y,w,h=R2;box(*R2,CARD)
+ tick('正手动作分解',x+31,251,OR)
+ for j,(fn,lab,tag) in enumerate([(85,'引拍','转体，拉开空间'),(94,'出球','右腿接近伸直'),(105,'收拍','拍头到了左肩外')]):
+  yy=302+j*195;r=(1301,yy,196,168);vis=clip(r,fn,[243,219,200][j],235,430)
+  sticks(vis,fn,AQ,OR,scale=.48)
+  if fn in racket:ring(vis(racket[fn]),12,YL,2)
+  on=([82,94,100][j]<=f<[94,100,200][j])
+  if on:cv.rectangle(im,(1299,yy-2),(1499,yy+170),YL,4,AA)
+  txt(1526,yy+37,lab,39,YL if on else WHT)
+  txt(1835,yy+41,f'{fn/30:.2f} s',27,LOW,'m','r')
+  txt(1526,yy+115,tag,31,GREY,'c','l',323)
+ txt(1572,894,'青色为关节连线，黄色为拍头',26,LOW,'r','m')
+def tiltshot(i,k,t):
+ header(1,t,OR,'从收拍到回转，只隔了几帧','肩髋中线与画面竖线的夹角估计')
+ for j,(r,c) in enumerate([(LFT,OR),(RGT,AQ)]):
+  x,y,w,h=r
+  f=105 if not j else min(114,105+max(0,(k-47)//6))
+  vis=clip((x,y,w,588),f,222,240,530)
+  tagframe(r,f,['对手触球','随后回转'][j],c)
+  sticks(vis,f,c,arm=True)
+  a,b,d=axis(vis,f,c)
+  if f in racket:ring(vis(racket[f]),30,YL)
+  box(x,y+588,w,142,CARD)
+  txt(x+30,835,['上身偏向左侧','身体开始转回'][j],39,WHT)
+  txt(x+30,890,'二维投影，不能代表真实重心',27,LOW,'r')
+  txt(x+w-40,854,'约 '+str(d)+'°',55,c,'c','r')
+def netshot(i,k,t):
+ header(1,t,OR,'正手后的第七板，这分没打到','第一分    /    回合结束')
+ f=min(125,103+k//5)
+ at=clip(R,f,303,217,650)
+ trail(at,f,105,14,YL,18,True)
+ tagframe(R,f,'慢放  1/5' if f not in [105,125] else '定格',OR)
+ if f>=112:label(at(ball[f]),817,386,'球停在网边',YL,26)
+ r=(1272,198,600,355);vis=clip(r,f,361,160,249)
+ trail(vis,f,105,12,YL,26,True)
+ badge(1295,243,'网前放大',YL,27)
+ box(1272,572,600,356,CARD);tick('让陪练来检验',1308,633,OR)
+ txt(1308,718,'如果他快挡回来',48,WHT)
+ txt(1308,787,'你能再接一板吗？',48,WHT)
+ txt(1308,870,'练两个落点  /  中路与正手',30,GREY)
+def demofigure(X,Y,z,u,c,ghost=False):
+ # diagram faces away from viewer, layered torso, racket path and joints
+ def position(a,b):return np.array([X,Y])+z*((1-u)*np.array(a)+u*np.array(b)-np.array([220,245]))
+ a=pose(105)
+ b=np.array([(182,160),(257,160),(194,254),(247,254),(158,306),(289,304),(130,367),(317,367),(157,214),(298,216)])
+ j=position(a,b)
+ head=position([155,143],[221,122])
+ hand=position([157,203],[285,192]); loose=position([162,249],[177,192])
+ bat=position([127,202],[269,164]);sh=(j[0]+j[1])/2;hp=(j[2]+j[3])/2
+ def limb(a,b,sz):
+  line(a,b,c,round(sz*z));dot(a,sz*z/2,c);dot(b,sz*z/2,c)
+ limb(sh,head,20);dot(head,22*z,c)
+ for m,n,th in [(0,8,15),(1,9,17),(2,4,25),(4,6,17),(3,5,25),(5,7,17),(2,3,36),(0,1,26)]:
+  limb(j[m],j[n],th)
+ for m in [6,7]:
+  pp=j[m];limb(pp,pp+np.array([1 if m==7 else -1,.32])*z*16,13)
+ limb(j[8],loose,12);limb(j[9],hand,12)
+ fill([(j[0]+np.array([-11,0])*z),(j[1]+np.array([9,0])*z),j[3]+np.array([9,4])*z,j[2]-np.array([8,-4])*z],c)
+ limb(hand,bat,6)
+ cv.ellipse(im,pt(bat),(round(16*z),round(12*z)),20-73*u,0,360,c if ghost else YL,-1,AA)
+ if ghost:return
+ for p,q in [(0,1),(0,2),(1,3),(2,3),(2,4),(3,5),(4,6),(5,7),(0,8),(1,9)]:line(j[p],j[q],AQ,5)
+ line(j[9],hand,AQ,5);line(j[8],loose,AQ,5)
+ for p in list(j)+[hand,loose]:join(p,9,AQ)
+ ring(bat,35,YL,3)
+ return bat
+def drillshow(i,k,t):
+ header(1,t,OR,'下一次，变线后顺势收回','训练建议    /    七成力起步')
+ r=(48,198,900,600);f=min(105,91+k//3)
+ vis=clip(r,f,215,240,528);tagframe(r,f,'实拍',OR)
+ sticks(vis,f,OR,scale=1)
+ if f in racket:ring(vis(racket[f]),32,YL,4)
+ box(48,798,900,130,CARD)
+ txt(81,863,'随挥到左肩外',44,OR);txt(916,862,'保留转体和变线',32,WHT,'c','r')
+ box(*RGT,CARD)
+ for y in range(222,780,47):line((988,y),(1854,y),LINE,1)
+ for x in range(1000,1860,49):line((x,220),(x,773),LINE,1)
+ badge(995,246,'目标动作示意',AQ,30)
+ txt(1830,248,'背面视角',27,GREY,'c','r')
+ u=sstep((k-44)/53) if k<109 else 1.0
+ demofigure(1422,533,1.76,0,(61,63,97),True)
+ bat=demofigure(1422,533,1.76,u,(116,91,20))
+ if k>37:
+  pts=np.array([[1258,457],[1321,440],[1384,424],[1446,407],[1508,390]])
+  n=int(1+u*4)
+  if n>1:dash(pts[0],bat,YL,3,10,7)
+ if u>.8:label(bat,1643,359,'拍回身前',YL,38,28)
+ box(972,798,900,130,DEEP);txt(1002,863,'左腿支撑，拍回身前',43,AQ)
+ txt(1835,863,'准备两点',32,WHT,'c','r')
+def chart(x,y,f):
+ box(x,y,600,730,CARD);tick('两只鞋的横向间距',x+31,y+52,BL)
+ txt(x+32,y+121,'原画面投影   /   像素',29,LOW,'r')
+ X,Y=x+56,y+490
+ def xy(n):
+  a,b=shoes[n];v=abs(a[0]-b[0])/2
+  return np.array([X+(n-215)*16.3,Y-v*2.87])
+ for i in (0,30,60,90):
+  yy=Y-2.87*i
+  line((X,yy),(X+490,yy),LINE,2)
+  txt(X-8,yy,str(i),21,LOW,'m','r')
+ n=min(245,max(215,f));ix=list(range(215,n+1))
+ if n>215:
+  p=[xy(a) for a in ix];polygon([[X,Y]]+p+[[p[-1][0],Y]],BL,.135);path(p,BL,5)
+ for n,tag in [(226,'转身'),(236,'抢接'),(242,'展开')]:
+  px,py=xy(n)
+  if n<=f:
+   dash((px,py),(px,Y+4),YL if n==236 else GREY,2,8,7);dot([px,py],9,YL if n==236 else BL)
+   txt(px,py-34,str(int(abs(shoes[n][0,0]-shoes[n][1,0])/2)),31,WHT,'i','m')
+   txt(px,Y+38,tag,27,YL if n==236 else GREY,'c','m')
+ if 215<=f<=245:ring(xy(f),15,YL,3)
+ line((x+35,y+580),(x+560,y+580),LINE,2)
+ txt(x+34,y+633,'只比较画面里的变化',35,WHT)
+ txt(x+34,y+686,'画面重合不代表两脚相碰',29,GREY,'r')
+def serves(i,k,t):
+ header(2,t,BL,['发完球，看看右脚怎么走','转身时，右脚从左侧移向右侧','对手已经抢接，右脚仍在移动','把转身和落脚连成一个动作'][i-11],['第二分    /    原速回放','第二分    /    双脚追踪','第二分    /    7.87 秒定格','第二分    /    相隔 6 帧'][i-11])
+ if i==11:
+  f=min(254,186+k)
+  if k>78:f=min(240,215+(k-79))
+  at=clip(R,f,308,225,714)
+  tagframe(R,f,'原速' if k<=78 else '再看右脚',BL)
+  trail(at,f,190,n=10)
+  if f>=210:stand(at,f)
+  box(*R2,CARD)
+  tick('发球后的第一步',1307,246,BL)
+  v=clip((1300,297,544,344),f,221,309,337)
+  if f>=210:stand(v,f)
+  txt(1306,704,'盯住右脚',52,WHT)
+  for j,(cc,tx) in enumerate([(YL,'右脚'),(BL,'左脚')]):
+   x=1326+208*j;ring((x,795),12,cc,3);txt(x+31,795,tx,32,cc)
+  txt(1306,876,'遮挡时，球心轨迹断开',29,LOW,'r')
+ elif i==12:
+  f=min(242,212+k//4)
+  at=clip(R,f,272,231,638)
+  tagframe(R,f,'慢放  1/4',BL)
+  trail(at,f,212,n=8)
+  if 226<=f<=242:sticks(at,f,BL,arm=False,scale=.8)
+  feet=stand(at,f);dim(feet,873,YL)
+  if f==226 or f==227:label(feet[1],567,752,'画面重合',YL,34,26)
+  chart(1272,198,f)
+ elif i==13:
+  f=236
+  at=clip(R,f,302,216,635);tagframe(R,f,'对手抢接',YL)
+  sticks(at,236,BL,arm=True)
+  feet=stand(at,236);dim(feet,882,YL)
+  target(at(ball[236]),33,YL)
+  trail(at,f,228,n=8)
+  # short speed trace on foot close-up
+  frame=min(242,229+max(0,k-10)//6)
+  box(*R2,CARD);tick('右脚特写',1306,248,YL)
+  rx=(1300,303,544,312);v=clip(rx,frame,262,341,328);stand(v,frame)
+  txt(1816,248,'%.2f s'%(frame/30),30,WHT,'m','r')
+  txt(1304,695,'转身时就准备落脚',45,WHT)
+  txt(1304,776,'对方挥拍时，右脚还在动',32,GREY,'r')
+  txt(1304,863,'这球疑似出台，不判漏接',30,LOW,'r')
+ elif i==14:
+  for j,(r,c) in enumerate([(LFT,YL),(RGT,AQ)]):
+   x,y,w,h=r
+   f=236 if j==0 else min(242,236+max(0,k-4)//6)
+   at=clip((x,y,w,573),f,264,234,587);tagframe(r,f,['对手触球','约 0.20 秒后' if f==242 else '慢放'][j],c)
+   sticks(at,f,c,scale=.88)
+   feet=stand(at,f);dim(feet,742,c)
+   if f==236:target(at(ball[f]),27,YL)
+   box(x,y+573,w,157,CARD);box(x,y+573,7,157,c)
+   txt(x+33,829,'鞋中心横向间距',35,WHT)
+   txt(x+32,886,'原片像素，非实际步幅',29,LOW,'r')
+   val=round(abs(shoes[f][1][0]-shoes[f][0][0])/2)
+   txt(x+w-42,847,'约 '+str(val)+' px',55,c,'c','r')
+def animatepath(a,b,t,c,numbered=False):
+ v=k01(t);p=a+(b-a)*v
+ if v>.01:
+  if np.linalg.norm(a-p)>20:arrow(a,p,c,5,17,True)
+  ring(p,12,c,3);dot(p,7,WHT)
+ if v>.98:pool(b,c,33)
+def row(sx,sy,n,topic,desc,c,focus):
+ if focus:box(sx-12,sy-56,832,114,DEEP)
+ dot([sx+37,sy],28,c if focus else LINE)
+ txt(sx+37,sy,n,30,DRK if focus else WHT,'i','m')
+ txt(sx+92,sy,topic,35,c if focus else WHT)
+ txt(sx+777,sy,desc,32,WHT if focus else GREY,'c','r')
+def training(i,k,t):
+ header(3,t,YL,['发完球，抢在第三板前落位','正手变线后，再防两个落点','十次有效回球，第七板上台几次？'][i-15],'20 分钟    /    陪练方案')
+ if i in [15,16]:
+  box(48,198,944,730,CARD);box(1016,198,856,730,NAV)
+  txt(94,321,'05' if i==15 else '10',150,YL,'v')
+  txt(262,351,'分钟',37,YL)
+  txt(935,343,'发球衔接' if i==15 else '第五板接第七板',46,WHT,'c','r')
+  line((98,427),(938,427),LINE,2)
+  if i==15:
+   entries=[('你发球','固定一种发球'),('陪练快回','反手或中路'),('你打第三板','瞄准持拍肘附近')]
+   cuts=[24,82,133]
+  else:
+   entries=[('第三板','反手过渡'),('第五板','七成力打他正手'),('第六板后','防中路或正手')]
+   cuts=[10,50,94]
+  pos=0 if k<cuts[1] else 1 if k<cuts[2] else 2
+  for j,(a,b) in enumerate(entries):row(109,520+141*j,str(j+1),a,b,BL if (i==15 and j==1) or (i==16 and j==2) else YL,pos==j)
+  tick('训练路线示意',1053,249,YL)
+  txt(1831,249,'陪练在上方',28,LOW,'c','r')
+  ptc=court(1262,300,366,515)
+  txt(1445,873,'你',31,WHT,'c','m')
+  if i==15:
+   a0=ptc(.14,.93);a1=ptc(.60,.20);a2=ptc(.19,.79);a3=ptc(.5,.79);a4=ptc(.48,.09)
+   animatepath(a0,a1,(k-20)/37,YL)
+   if k>82:
+    animatepath(a1,a2,(k-82)/34,BL);animatepath(a1,a3,(k-82)/34,BL)
+    badge(1243,709,'反手',BL,26,'r');badge(1652,710,'中路',BL,26)
+   if k>133:
+    animatepath(a2,a4,(k-133)/33,YL)
+    badge(1244,342,'持拍肘',YL,28,'r')
+  else:
+   a=ptc(.22,.86);b=ptc(.71,.18);e=ptc(.66,.80);f=ptc(.20,.14);g=ptc(.5,.86);h=ptc(.87,.86)
+   animatepath(a,b,(k-6)/25,YL)
+   if k>=31:animatepath(b,e,(k-31)/20,GREY)
+   if k>51:animatepath(e,f,(k-51)/24,YL)
+   if k>91:
+    animatepath(f,g,(k-91)/29,BL);animatepath(f,h,(k-91)/29,BL)
+    badge(1244,753,'中路',BL,26,'r');badge(1653,753,'正手',BL,26)
+  dot((1082,864),9,YL);txt(1103,864,'你的球',27,YL)
+  dot((1668,864),9,BL);txt(1694,864,'随机回球',27,BL)
+ else:
+  box(48,198,946,730,CARD)
+  tick('最后 5 分钟    /    训练目标',94,266,YL)
+  txt(112,483,'7',290,YL,'v')
+  txt(286,522,'/ 10',153,WHT,'v')
+  txt(927,556,'第七板上台',40,WHT,'c','r')
+  for j in range(10):
+   x=100+84*j
+   good=j<7 and k>=34+j*9
+   box(x,682,68,67,YL if good else LINE)
+   txt(x+34,715,str(j+1),27,DRK if good else GREY,'i','m')
+  txt(100,848,'目标示意，先记录自己的起点',32,LOW)
+  r=(1016,198,856,730)
+  vis=clip((1016,198,856,389),min(105,60+k//3),322,195,647)
+  if k//3<=45:trail(vis,60+k//3,n=9)
+  else:target(vis(ball[105]),26,YL)
+  box(1016,587,856,341,DEEP)
+  tick('计分规则',1056,647,YL)
+  for j,a in enumerate(['陪练挡到中路或正手，才计一次。','你接回台上算成功，漏接算失败。','陪练没挡到约定区域，重打。']):
+   txt(1055,726+j*69,a,34,WHT if j<2 else GREY,'c' if j<2 else 'r')
+def render(i,k):
+ global im
+ im=bg.copy()
+ t=k/30
+ if i in [0,18]:openview(i,k,t)
+ elif 1<=i<=5:highlight(k,i,t)
+ elif i==6:bands(i,k,t)
+ elif i==7:stickshot(i,k,t)
+ elif i==8:tiltshot(i,k,t)
+ elif i==9:netshot(i,k,t)
+ elif i==10:drillshow(i,k,t)
+ elif i in [11,12,13,14]:serves(i,k,t)
+ else:training(i,k,t)
+ cap=[q for a,q in captions[i] if t>=a][-1]
+ c=AQ if i<6 else OR if i<11 else BL if i<15 else YL
+ footer(i,k,cap,c)
+ if i>0 and k<10:
+  x=round(1920*tween(k/10));wid=round(124*(1-k/10))
+  if k>0:fill([(x,94),(x+wid,94),(x-100+wid,930),(x-100,930)],c)
+ if i==18 and k>length[i]-17:cv.convertScaleAbs(im,im,alpha=(length[i]-1-k)/16)
+ return im
+def encode(i):
+ path=folder/f'part{i:02}.mp4'
+ cmd=['ffmpeg','-loglevel','error','-y','-nostdin','-f','rawvideo','-s','1920x1080','-pix_fmt','bgr24','-r','30','-i','-','-vf','scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p','-an','-c:v','libx264','-crf','16','-preset','veryfast','-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709','-threads','2','-filter_threads','1',str(path)]
+ p=sp.Popen(cmd,stdin=sp.PIPE)
+ for k in range(length[i]):p.stdin.write(memoryview(render(i,k)))
+ p.stdin.close()
+ assert p.wait()==0
+ print('encoded',i,flush=True)
+def samples(p,ids,ks=(.38,.85)):
+ proc=sp.Popen(['ffmpeg','-loglevel','error','-y','-nostdin','-f','rawvideo','-s','1920x1080','-pix_fmt','bgr24','-r','1','-i','-','-vf','scale=1280:720,format=yuv420p','-an','-c:v','libx264','-crf','12','-preset','ultrafast','-threads','3','-filter_threads','2',str(folder/(p+'.mp4'))],stdin=sp.PIPE)
+ for i in ids:
+  for r in ks:
+   k=int(length[i]*r)
+   proc.stdin.write(memoryview(render(i,k)))
+ proc.stdin.close();assert proc.wait()==0
+if __name__=='__main__':
+ import multiprocessing as mp
+ ids=list(map(int,sys.argv[2:]))
+ if sys.argv[1]=='render':
+  with mp.get_context('fork').Pool(3) as p:p.map(encode,ids,chunksize=1)
+ elif sys.argv[1]=='test':
+  for i in ids:
+   for k in range(0,length[i],4):render(i,k)
+   print(i)
+ else:samples(sys.argv[1],ids)
